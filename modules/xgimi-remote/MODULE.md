@@ -23,7 +23,9 @@ Controls XGIMI projectors (Z-series / H-series / RS-series) directly from Home A
 ## Step 2 — Deploy `xgimi_bridge.py`
 1. Instantiate `templates/xgimi_bridge.py.tmpl` with `site_profile.yaml` values.
 2. Create and enable `~/.config/systemd/user/xgimi-bridge.service`.
-3. Copy `templates/dashboards/xgimi.yaml.tmpl` to `/config/dashboards/xgimi.yaml` and register it in `configuration.yaml`.
+3. Copy `templates/www/media-remote-card.js` to `/config/www/media-remote-card.js` and register `/local/media-remote-card.js?v=1` in `/config/.storage/lovelace_resources`.
+4. Copy `templates/dashboards/xgimi.yaml.tmpl` to `/config/dashboards/xgimi.yaml` and register it in `configuration.yaml`.
+5. *(Optional)* Add Home Assistant's built-in **Apple TV** integration so `media-remote-card.js` provides a unified **Apple TV + XGIMI** 1-screen remote (mode switcher, unified projector volume bar, Apple TV quick-launch apps in Apple TV mode, and 3-button projector quick bar: Autofocus / Settings / Menu).
 
 ## Battle-Tested Pitfalls
 1. **Randomized Wi-Fi MAC Changes IP After Reboot**:

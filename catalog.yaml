@@ -138,7 +138,7 @@ modules:
     depends_on: [core]
     summary: >
       Auto-discovering LAN remote (UDP 16735 + TCP 13145 native Settings)
-      with 2-phase 9s BLE wake-on-power and anti-mistap HA D-pad dashboard.
+      with 2-phase 9s BLE wake-on-power and unified Apple TV + XGIMI custom remote card (`media-remote-card.js`).
     hardware:
       - "XGIMI projector on same LAN + host Bluetooth adapter for BLE wake"
     unit_tests:

@@ -153,6 +153,7 @@ docker exec msh-test-mosquitto mosquitto_pub -h 127.0.0.1 -t smarthome/repro/tes
 
 cp "$ROOT_DIR/modules/audio-hub/templates/www/audio-pipeline-card.js" "$SANDBOX/ha_config/www/"
 cp "$ROOT_DIR/modules/audio-hub/templates/www/bluetooth-manager-card.js" "$SANDBOX/ha_config/www/"
+cp "$ROOT_DIR/modules/xgimi-remote/templates/www/media-remote-card.js" "$SANDBOX/ha_config/www/"
 cp "$SANDBOX/rendered/modules/audio-hub/templates/dashboards/audio.yaml" "$SANDBOX/ha_config/dashboards/"
 cp "$SANDBOX/rendered/modules/audio-hub/templates/dashboards/bluetooth.yaml" "$SANDBOX/ha_config/dashboards/"
 
@@ -190,7 +191,7 @@ for i in $(seq 1 45); do
 done
 [ "$ha_ok" = "1" ] && ok "Fresh isolated Home Assistant booted (HTTP 200 on :18123)" || fail "Fresh Home Assistant failed to boot"
 
-for js in /local/audio-pipeline-card.js /local/bluetooth-manager-card.js; do
+for js in /local/audio-pipeline-card.js /local/bluetooth-manager-card.js /local/media-remote-card.js; do
   code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:18123$js")
   [ "$code" = "200" ] && ok "Fresh HA serves $js -> HTTP 200" || fail "Fresh HA $js -> HTTP $code"
 done

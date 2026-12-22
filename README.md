@@ -27,7 +27,7 @@ cd my-smart-home
 | **`audio-hub`** | 可选 | PipeWire 5 段实时 EQ + AirPlay 2 + 可选 DLNA + 动态多蓝牙输入 + 3.5mm AUX/蓝牙一键切换 + 信号链/蓝牙管理自定义卡片 |
 | **`music-assistant`** | 可选 | Music Assistant 无损音乐中枢（ALSA Squeezelite 专属解耦通道 + 可选网易云 VIP 防 405 三车道代理） |
 | **`camera-frigate`** | 可选 | Frigate NVR（RTSP/USB WebRTC）+ 滚动配额 + 可选 Google Drive 零拷贝硬链接秒传 |
-| **`xgimi-remote`** | 可选 | 极米投影仪 LAN 自动发现 + 2 段 9s BLE 蓝牙唤醒 + 防误触遥控面板 |
+| **`xgimi-remote`** | 可选 | 极米投影仪 LAN 自动发现 + 2 段 9s BLE 蓝牙唤醒 + Apple TV / 极米统一影音遥控卡片（`media-remote-card.js`） |
 | **`thread-lights`** | 可选 | nRF52840 OpenThread 边界路由器 + Thread/Matter 呼吸灯底座 |
 
 ## 隐私与自检
