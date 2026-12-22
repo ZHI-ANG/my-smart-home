@@ -1,0 +1,27 @@
+services:
+  otbr:
+    image: openthread/otbr:latest
+    container_name: otbr
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+      - {{RCP_SERIAL_BY_ID}}:/dev/ttyRCP
+    volumes:
+      - ./data:/var/lib/thread
+    environment:
+      - INFRA_IF_NAME={{NET_IFACE}}
+      - FIREWALL=0
+      - NAT64=0
+      - OTBR_WEB_PORT=8080
+      - OTBR_REST_LISTEN_ADDR=0.0.0.0
+      - OTBR_REST_PORT=8081
+    command:
+      - --radio-url
+      - spinel+hdlc+uart:///dev/ttyRCP?uart-baudrate=115200
+      - --backbone-interface
+      - {{NET_IFACE}}

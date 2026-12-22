@@ -1,0 +1,81 @@
+title: 极米投影
+views:
+  - title: Remote
+    path: remote
+    icon: mdi:projector
+    cards:
+      - type: entities
+        show_header_toggle: false
+        entities:
+          - entity: binary_sensor.xgimi_projector_zhuang_tai
+            name: 投影仪状态
+      - type: horizontal-stack
+        cards:
+          - type: button
+            entity: button.xgimi_projector_dian_yuan
+            name: 电源
+            icon: mdi:power
+            tap_action:
+              action: toggle
+          - type: button
+            entity: button.xgimi_projector_she_zhi
+            name: 设置
+            icon: mdi:cog
+          - type: button
+            entity: button.xgimi_projector_cai_dan
+            name: 菜单
+            icon: mdi:menu
+          - type: button
+            entity: button.xgimi_projector_zi_dong_dui_jiao
+            name: 对焦
+            icon: mdi:image-filter-center-focus
+      - type: horizontal-stack
+        cards:
+          - type: button
+            entity: button.xgimi_projector_fan_hui
+            name: 返回
+            icon: mdi:arrow-left
+          - type: button
+            entity: button.xgimi_projector_zhu_ye
+            name: 主页
+            icon: mdi:home
+          - type: button
+            entity: button.xgimi_projector_yin_liang_2
+            name: 音量-
+            icon: mdi:volume-minus
+          - type: button
+            entity: button.xgimi_projector_yin_liang
+            name: 音量+
+            icon: mdi:volume-plus
+      - type: grid
+        columns: 3
+        square: false
+        cards:
+          - type: vertical-stack
+            cards: []
+          - type: button
+            entity: button.xgimi_projector_shang
+            name: 上
+            icon: mdi:chevron-up
+          - type: vertical-stack
+            cards: []
+          - type: button
+            entity: button.xgimi_projector_zuo
+            name: 左
+            icon: mdi:chevron-left
+          - type: button
+            entity: button.xgimi_projector_que_ren
+            name: 确认
+            icon: mdi:checkbox-blank-circle-outline
+          - type: button
+            entity: button.xgimi_projector_you
+            name: 右
+            icon: mdi:chevron-right
+          - type: vertical-stack
+            cards: []
+          - type: button
+            entity: button.xgimi_projector_xia
+            name: 下
+            icon: mdi:chevron-down
+          - type: vertical-stack
+            cards: []

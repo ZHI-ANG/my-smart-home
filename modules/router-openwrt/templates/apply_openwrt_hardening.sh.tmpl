@@ -1,0 +1,50 @@
+#!/usr/bin/env sh
+# OpenWrt 25.12+ hardening template (instantiate {{...}} placeholders before running on router).
+set -eu
+
+ROUTER_LAN_IP="{{ROUTER_LAN_IP}}"
+COUNTRY_CODE="{{WIFI_COUNTRY_CODE}}"
+
+# 1. Harden Dropbear SSH (key-only, LAN-only)
+uci set dropbear.@dropbear[0].PasswordAuth='off'
+uci set dropbear.@dropbear[0].RootPasswordAuth='off'
+uci set dropbear.@dropbear[0].Interface='lan'
+uci commit dropbear
+
+# 2. Harden LuCI uhttpd (bind LAN IP only)
+uci -q delete uhttpd.main.listen_http || true
+uci -q delete uhttpd.main.listen_https || true
+uci add_list uhttpd.main.listen_http="${ROUTER_LAN_IP}:80"
+uci add_list uhttpd.main.listen_https="${ROUTER_LAN_IP}:443"
+uci commit uhttpd
+
+# 3. Firewall hardening + hardware flow offloading
+uci set firewall.@defaults[0].syn_flood='1'
+uci set firewall.@defaults[0].flow_offloading='1'
+uci set firewall.@defaults[0].flow_offloading_hw='1'
+uci set firewall.@zone[1].input='DROP'
+uci set firewall.@zone[1].forward='DROP'
+uci set firewall.@zone[1].masq='1'
+uci set firewall.@zone[1].mtu_fix='1'
+uci commit firewall
+
+# 4. Wireless country code (never hide SSID)
+uci -q set wireless.radio0.country="${COUNTRY_CODE}" || true
+uci -q set wireless.radio1.country="${COUNTRY_CODE}" || true
+uci commit wireless
+
+# 5. Encrypted DNS (DoH) — requires https-dns-proxy installed
+if [ -f /etc/config/https-dns-proxy ]; then
+  uci set https-dns-proxy.config.force_dns='1'
+  uci set https-dns-proxy.config.canary_domains_icloud='0'
+  uci commit https-dns-proxy
+  uci set dhcp.@dnsmasq[0].noresolv='1'
+  uci set dhcp.@dnsmasq[0].rebind_protection='1'
+  uci commit dhcp
+fi
+
+/etc/init.d/dropbear restart
+/etc/init.d/uhttpd restart
+/etc/init.d/firewall reload
+/etc/init.d/dnsmasq restart
+echo "OPENWRT_HARDENING_APPLIED"

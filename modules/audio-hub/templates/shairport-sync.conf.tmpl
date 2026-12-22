@@ -1,0 +1,35 @@
+general = {
+    name = "{{ROOM_NAME}} Audio (AirPlay2)";
+    interface = "{{NET_IFACE}}";
+    port = 7000;
+    output_backend = "pipewire";
+    mdns_backend = "avahi";
+    ignore_volume_control = "no";
+    default_airplay_volume = -6.0;
+    volume_range_db = 40;
+    volume_control_profile = "dasl_tapered";
+};
+
+dsp = {
+    loudness_enabled = "yes";
+    loudness_reference_volume_db = -16.0;
+};
+
+pw = {
+    application_name = "Audio Hub AirPlay";
+};
+
+metadata = {
+    enabled = "yes";
+    include_cover_art = "yes";
+};
+
+mqtt = {
+    enabled = "yes";
+    hostname = "127.0.0.1";
+    port = 1883;
+    topic = "smarthome/audio/airplay";
+    publish_parsed = "yes";
+    publish_cover = "yes";
+    enable_remote = "yes";
+};

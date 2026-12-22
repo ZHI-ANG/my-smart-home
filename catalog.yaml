@@ -1,0 +1,158 @@
+schema_version: 1
+project: my-smart-home
+description: >
+  Agent-First Portable Smart-Home Blueprint (Router -> Linux Host -> Home Assistant -> Modules).
+  Designed for effortless cross-home / hardware migration and modular zero-experience sharing.
+
+core:
+  id: core
+  name: "Core SmartHome Base"
+  required: true
+  path: core/
+  provides:
+    - docker_compose_network
+    - mosquitto_mqtt_v5
+    - home_assistant
+    - trilingual_dashboard_selector
+  ports:
+    - "1883/tcp (Mosquitto MQTT v5)"
+    - "8123/tcp (Home Assistant)"
+  hardware:
+    - "Linux host (Ubuntu 24.04 / Debian 12+ recommended, x86_64 or ARM64)"
+    - "Docker Engine + Compose v2"
+
+modules:
+  - id: router-openwrt
+    name: "Portable Isolated Smart-Home Router (OpenWrt)"
+    status: ready
+    path: modules/router-openwrt/
+    depends_on: []
+    summary: >
+      Self-contained private smart-home LAN (OpenWrt 25.12+) supporting both wired WAN
+      and 5GHz wireless repeater + MAC spoofing, WAN DROP firewall, DoH encrypted DNS,
+      dual-band Wi-Fi separation, DHCP static leases, and optional IoT camera WAN blocking.
+    hardware:
+      - "OpenWrt-capable router (e.g. ARM64/x86 OpenWrt 24.10/25.12+)"
+    optional_features:
+      - id: wireless_repeater_5g
+        default: false
+        description: "5GHz upstream wireless repeater + MAC spoofing (instead of wired WAN)"
+      - id: doh_dns
+        default: true
+        description: "Encrypted DNS-over-HTTPS via https-dns-proxy"
+      - id: camera_wan_block
+        default: false
+        description: "Block selected IoT/camera MACs from accessing WAN"
+
+  - id: audio-hub
+    name: "Pro-Audio Multi-Source Hub"
+    status: ready
+    path: modules/audio-hub/
+    depends_on: [core]
+    summary: >
+      Turns a Linux host into a studio-style bedroom/living-room audio mixer:
+      PipeWire 5-stage DSP (35Hz HPF, Auto-Headroom, 3-band live parametric EQ),
+      AirPlay 2, DLNA, dynamic per-device Bluetooth inputs with UTF-8 AVRCP track titles,
+      1-tap 3.5mm AUX Wired / Bluetooth Wireless speaker switching,
+      plus custom HA Signal Pipeline & Phone-Style Bluetooth Manager cards.
+    hardware:
+      - "Speaker connected via 3.5mm AUX, USB DAC, or Bluetooth A2DP"
+      - "Optional: Bluetooth adapter (for AirPlay/BT coexistence, 3.5mm AUX or dual BT recommended)"
+    ports:
+      - "7000/tcp (AirPlay 2 / shairport-sync)"
+      - "49494/tcp (DLNA renderer, optional)"
+    optional_features:
+      - id: airplay2
+        default: true
+        description: "AirPlay 2 receiver (shairport-sync)"
+      - id: dlna
+        default: false
+        description: "DLNA / UPnP audio renderer (gmediarender)"
+      - id: bluetooth_inputs
+        default: true
+        description: "Dynamic multi-device Bluetooth audio inputs + phone-style BT manager card"
+      - id: aux_wired_mode
+        default: true
+        description: "1-tap 3.5mm AUX wired / Bluetooth wireless speaker switching"
+      - id: pipewire_eq
+        default: true
+        description: "PipeWire 5-stage DSP (35Hz HPF, Auto-Headroom, 3-band live EQ)"
+    unit_tests:
+      - "modules/audio-hub/tests/test_audio_hub.py"
+
+  - id: music-assistant
+    name: "Music Assistant + Lossless Squeezelite (+ Optional NetEase Proxy)"
+    status: ready
+    path: modules/music-assistant/
+    depends_on: [core, audio-hub]
+    summary: >
+      Dedicated lossless Music Assistant server streaming into audio-hub via
+      ALSA Squeezelite (decoupled volume, EBU R128 loudness normalization, Smart Fades),
+      plus optional 3-lane QoS NetEase Cloud Music proxy (anti-405, gray-track filter, playlist pre-warmer).
+    hardware:
+      - "Same Linux host running audio-hub"
+    ports:
+      - "8095/tcp (Music Assistant Web/PWA)"
+      - "3000/tcp (Optional NCM QoS Proxy -> 3002 netease-api)"
+    optional_features:
+      - id: squeezelite
+        default: true
+        description: "Lossless ALSA Squeezelite dedicated player into audio-hub"
+      - id: netease_proxy
+        default: false
+        description: "NetEase Cloud Music VIP anti-405 3-lane QoS proxy"
+    unit_tests:
+      - "modules/music-assistant/tests/test_ncm_proxy.py"
+
+  - id: camera-frigate
+    name: "Frigate NVR + Local Quota + Optional Cloud Backup"
+    status: ready
+    path: modules/camera-frigate/
+    depends_on: [core]
+    summary: >
+      RTSP & USB webcam NVR with go2rtc WebRTC live view, 32GB local rolling quota,
+      and optional rclone Google Drive instant sync via zero-copy local-timezone hardlinks.
+    hardware:
+      - "RTSP IP camera(s) and/or USB webcam"
+    ports:
+      - "5000/tcp (Frigate Web/PWA)"
+      - "8555/tcp+udp (go2rtc WebRTC)"
+    optional_features:
+      - id: rtsp_cameras
+        default: true
+        description: "Network RTSP IP cameras"
+      - id: usb_webcam
+        default: false
+        description: "Local USB webcam via /dev/v4l/by-id/"
+      - id: gdrive_backup
+        default: false
+        description: "rclone Google Drive instant clip/video sync with local-TZ hardlink mirror"
+      - id: away_mode_automation
+        default: true
+        description: "HA away-mode auto-arming for cameras"
+
+  - id: xgimi-remote
+    name: "XGIMI Projector LAN + BLE Wake Remote"
+    status: ready
+    path: modules/xgimi-remote/
+    depends_on: [core]
+    summary: >
+      Auto-discovering LAN remote (UDP 16735 + TCP 13145 native Settings)
+      with 2-phase 9s BLE wake-on-power and anti-mistap HA D-pad dashboard.
+    hardware:
+      - "XGIMI projector on same LAN + host Bluetooth adapter for BLE wake"
+    unit_tests:
+      - "modules/xgimi-remote/tests/test_xgimi_remote.py"
+
+  - id: thread-lights
+    name: "Thread OTBR + Thread RGB Lights"
+    status: ready
+    path: modules/thread-lights/
+    depends_on: [core]
+    summary: >
+      nRF52840 OpenThread Border Router (:8080/:8081) for Matter/Thread or ESP32-C6 RGB lights.
+    hardware:
+      - "Nordic nRF52840 USB Dongle flashed with OpenThread RCP firmware"
+    ports:
+      - "8080/tcp (OTBR Web UI)"
+      - "8081/tcp (OTBR REST API)"

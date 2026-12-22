@@ -1,0 +1,41 @@
+services:
+  music-assistant:
+    image: ghcr.io/music-assistant/server:latest
+    container_name: music-assistant
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - TZ={{TZ}}
+      - LOG_LEVEL=info
+    volumes:
+      - ./music-assistant-data:/data
+
+  squeezelite:
+    build: ./squeezelite
+    image: smarthome/squeezelite:latest
+    container_name: squeezelite
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - PULSE_SERVER=unix:/run/user/{{UID}}/pulse/native
+    volumes:
+      - /run/user/{{UID}}/pulse:/run/user/{{UID}}/pulse
+    command:
+      - "-s"
+      - "127.0.0.1"
+      - "-n"
+      - "{{SQUEEZELITE_NAME}}"
+      - "-m"
+      - "{{SQUEEZELITE_MAC}}"
+      - "-o"
+      - "default"
+      - "-C"
+      - "5"
+
+  # Optional: uncomment if using NetEase Cloud Music VIP + ncm_proxy.py
+  # netease-api:
+  #   image: moefurina/ncm-api:latest
+  #   container_name: netease-api
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:3002:3000"

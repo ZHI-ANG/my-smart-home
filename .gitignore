@@ -1,0 +1,13 @@
+# Local deployment profile & secrets (NEVER commit)
+site_profile.yaml
+.env
+*.local.json
+.mixer_state.json
+.output_state.json
+.eq_state.json
+.keepalive_enabled
+prewarm_playlists.json
+ble_token.txt
+__pycache__/
+*.pyc
+.DS_Store

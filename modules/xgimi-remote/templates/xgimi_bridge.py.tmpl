@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+import concurrent.futures
+import json
+import os
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+DEFAULT_XGIMI_IP = "{{XGIMI_DEFAULT_IP}}"
+LAST_IP_FILE = "{{XGIMI_DATA_DIR}}/.last_ip"
+LAN_SUBNET_PREFIX = "{{LAN_SUBNET_PREFIX}}"
+XGIMI_PORT = 16735
+XGIMI_TCP_PORT = 13145
+XGIMI_TCP_MAGIC = b"\xff\xff\xe0\x4a"
+XGIMI_SETTINGS_JSON = b'{"action":50036,"commonCmd":{"action":"3","code":"12","type":"inst"}}'
+XGIMI_BT_MAC = "{{XGIMI_BT_MAC}}"
+XGIMI_BLE_TOKEN_FILE = "{{XGIMI_DATA_DIR}}/ble_token.txt"
+
+XGIMI_SERVICE_UUID = "00001812-0000-1000-8000-00805f9b34fb"
+XGIMI_MANUFACTURER_ID = 0x0046
+XGIMI_ADV_DURATION = 4.0
+
+DEVICE_INFO = {
+    "identifiers": ["xgimi_projector"],
+    "name": "{{PROJECTOR_NAME}}",
+    "manufacturer": "XGIMI",
+    "model": "{{PROJECTOR_MODEL}}",
+}
+
+KEYS = {
+    "power":     ("电源",       "KEYPRESSES:116",  "mdi:power"),
+    "home":      ("主页",       "KEYPRESSES:35",   "mdi:home"),
+    "back":      ("返回",       "KEYPRESSES:48",   "mdi:arrow-left"),
+    "menu":      ("菜单",       "KEYPRESSES:139",  "mdi:menu"),
+    "settings":  ("设置",       "KEYPRESSES:2094", "mdi:cog"),
+    "up":        ("上",         "KEYPRESSES:36",   "mdi:chevron-up"),
+    "down":      ("下",         "KEYPRESSES:38",   "mdi:chevron-down"),
+    "left":      ("左",         "KEYPRESSES:50",   "mdi:chevron-left"),
+    "right":     ("右",         "KEYPRESSES:37",   "mdi:chevron-right"),
+    "ok":        ("确认",       "KEYPRESSES:49",   "mdi:checkbox-blank-circle-outline"),
+    "vol_up":    ("音量 +",     "KEYPRESSES:115",  "mdi:volume-plus"),
+    "vol_down":  ("音量 -",     "KEYPRESSES:114",  "mdi:volume-minus"),
+    "mute":      ("静音",       "KEYPRESSES:113",  "mdi:volume-off"),
+    "source":    ("输入源",     "KEYPRESSES:251",  "mdi:video-input-hdmi"),
+    "autofocus": ("自动对焦",   "KEYPRESSES:253",  "mdi:image-filter-center-focus"),
+}
+
+T_ONLINE = "smarthome/xgimi/online/state"
+T_CMD_PREFIX = "smarthome/xgimi/key/"
+
+_ble_lock = threading.Lock()
+_ip_lock = threading.Lock()
+_adv_seq = 0
+_last_scan_ts = 0.0
+
+def _load_last_ip() -> str:
+    try:
+        if os.path.exists(LAST_IP_FILE):
+            ip = open(LAST_IP_FILE, "r", encoding="utf-8").read().strip()
+            if ip.startswith(LAN_SUBNET_PREFIX):
+                return ip
+    except Exception:
+        pass
+    return DEFAULT_XGIMI_IP
+
+_current_ip = _load_last_ip()
+
+def _save_last_ip(ip: str):
+    try:
+        with open(LAST_IP_FILE, "w", encoding="utf-8") as f:
+            f.write(ip + "\n")
+    except Exception:
+        pass
+
+def _probe_tcp_13145(ip: str, timeout: float = 0.4) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex((ip, XGIMI_TCP_PORT)) == 0
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+def discover_xgimi_ip(force: bool = False) -> str | None:
+    global _current_ip, _last_scan_ts
+    with _ip_lock:
+        if _probe_tcp_13145(_current_ip, 0.5):
+            return _current_ip
+        now = time.monotonic()
+        if not force and (now - _last_scan_ts) < 15.0:
+            return None
+        _last_scan_ts = now
+
+    # Scan DHCP range {{LAN_SUBNET_PREFIX}}100..250 in parallel (<0.6s)
+    candidates = [f"{LAN_SUBNET_PREFIX}{i}" for i in range(100, 251) if f"{LAN_SUBNET_PREFIX}{i}" != "{{HOST_LAN_IP}}"]
+    found = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        fut_to_ip = {ex.submit(_probe_tcp_13145, ip, 0.35): ip for ip in candidates}
+        for fut in concurrent.futures.as_completed(fut_to_ip):
+            if fut.result():
+                found = fut_to_ip[fut]
+                break
+    if found:
+        with _ip_lock:
+            if found != _current_ip:
+                print(f"[xgimi] Auto-discovered new IP: {_current_ip} -> {found}", flush=True)
+                _current_ip = found
+                _save_last_ip(found)
+        return found
+    return None
+
+def is_online(allow_scan: bool = True) -> bool:
+    with _ip_lock:
+        ip = _current_ip
+    if _probe_tcp_13145(ip, 0.6):
+        return True
+    if allow_scan:
+        return discover_xgimi_ip(force=False) is not None
+    return False
+
+def get_active_ip() -> str:
+    with _ip_lock:
+        ip = _current_ip
+    if _probe_tcp_13145(ip, 0.4):
+        return ip
+    found = discover_xgimi_ip(force=True)
+    return found or ip
+
+def get_ble_wake_payload() -> bytes:
+    if os.path.exists(XGIMI_BLE_TOKEN_FILE):
+        raw = open(XGIMI_BLE_TOKEN_FILE, "r", encoding="utf-8").read().strip().replace(" ", "").replace(":", "")
+        if raw:
+            return bytes.fromhex(raw)
+    addr = bytes.fromhex(XGIMI_BT_MAC.replace(":", ""))
+    return b"\x00" + addr[::-1] + bytes.fromhex("ffffff3243524b544d")
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+
+class XgimiWakeAdv(dbus.service.Object):
+    def __init__(self, bus, path, payload: bytes, adv_type: str = "peripheral"):
+        super().__init__(bus, path)
+        self._payload = payload
+        self._adv_type = adv_type
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        if iface != "org.bluez.LEAdvertisement1":
+            return {}
+        return {
+            "Type": dbus.String(self._adv_type),
+            "ServiceUUIDs": dbus.Array([XGIMI_SERVICE_UUID], signature="s"),
+            "MinInterval": dbus.UInt32(20),
+            "MaxInterval": dbus.UInt32(30),
+            "ManufacturerData": dbus.Dictionary(
+                {dbus.UInt16(XGIMI_MANUFACTURER_ID): dbus.Array([dbus.Byte(b) for b in self._payload], signature="y")},
+                signature="qv",
+            ),
+        }
+
+    @dbus.service.method("org.bluez.LEAdvertisement1", in_signature="", out_signature="")
+    def Release(self):
+        pass
+
+def _run_ble_adv_phase(bus, mgr, payload: bytes, adv_type: str, duration: float):
+    global _adv_seq
+    _adv_seq += 1
+    path = f"/com/smarthome/xgimi/wake_{_adv_seq}"
+    adv = XgimiWakeAdv(bus, path, payload, adv_type=adv_type)
+    loop = GLib.MainLoop()
+    registered = {"ok": False}
+
+    def on_ok():
+        registered["ok"] = True
+        print(f"[xgimi] BLE wake ({adv_type}, {duration}s) registered", flush=True)
+
+    def on_err(err):
+        print(f"[xgimi] BLE wake ({adv_type}) error: {err}", flush=True)
+        loop.quit()
+
+    def on_timeout():
+        loop.quit()
+        return False
+
+    try:
+        mgr.RegisterAdvertisement(path, {}, reply_handler=on_ok, error_handler=on_err)
+        GLib.timeout_add(int(duration * 1000), on_timeout)
+        loop.run()
+    finally:
+        if registered["ok"]:
+            try:
+                mgr.UnregisterAdvertisement(path)
+            except Exception:
+                pass
+        try:
+            adv.remove_from_connection()
+        except Exception:
+            pass
+
+def send_ble_wake(duration: float = XGIMI_ADV_DURATION):
+    with _ble_lock:
+        payload = get_ble_wake_payload()
+        print(f"[xgimi] BLE wake 2-phase broadcast payload={payload.hex()}", flush=True)
+        bus = dbus.SystemBus()
+        mgr = dbus.Interface(bus.get_object("org.bluez", "/org/bluez/hci0"), "org.bluez.LEAdvertisingManager1")
+        _run_ble_adv_phase(bus, mgr, payload, "peripheral", 5.0)
+        _run_ble_adv_phase(bus, mgr, payload, "broadcast", 4.0)
+        print("[xgimi] BLE wake finished", flush=True)
+
+def mqtt_pub(topic, payload, retain=True):
+    cmd = ["docker", "exec", "mosquitto", "mosquitto_pub", "-h", "127.0.0.1", "-t", topic, "-m", str(payload)]
+    if retain:
+        cmd.append("-r")
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+def send_udp(msg, ip):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(msg.encode(), (ip, XGIMI_PORT))
+    finally:
+        s.close()
+
+def send_tcp_cmd(payload: bytes, ip: str):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2.5)
+    try:
+        s.connect((ip, XGIMI_TCP_PORT))
+        s.sendall(XGIMI_TCP_MAGIC + struct.pack(">I", len(payload)) + payload)
+        resp = s.recv(1024)
+        print(f"[xgimi] TCP 13145 ({ip}) ack len={len(resp)}", flush=True)
+    except Exception as e:
+        print(f"[xgimi] TCP 13145 ({ip}) err: {e}", flush=True)
+    finally:
+        s.close()
+
+def publish_discovery():
+    mqtt_pub("homeassistant/binary_sensor/xgimi_proj_online/config", json.dumps({
+        "name": "极米在线状态",
+        "unique_id": "xgimi_proj_online",
+        "state_topic": T_ONLINE,
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "device_class": "power",
+        "icon": "mdi:projector",
+        "device": DEVICE_INFO,
+    }, ensure_ascii=False), retain=True)
+    for key, (label, _, icon) in KEYS.items():
+        mqtt_pub(f"homeassistant/button/xgimi_proj_{key}/config", json.dumps({
+            "name": label,
+            "unique_id": f"xgimi_proj_{key}",
+            "command_topic": f"{T_CMD_PREFIX}{key}",
+            "payload_press": "PRESS",
+            "icon": icon,
+            "device": DEVICE_INFO,
+        }, ensure_ascii=False), retain=True)
+    mqtt_pub(T_ONLINE, "ON" if is_online() else "OFF", retain=True)
+
+def handle_key(key):
+    if key == "power":
+        if is_online(allow_scan=True):
+            ip = get_active_ip()
+            print(f"[xgimi] Online ({ip}) -> UDP power off", flush=True)
+            send_udp(KEYS["power"][1], ip)
+        else:
+            print("[xgimi] Offline -> BLE wake power on", flush=True)
+            threading.Thread(target=send_ble_wake, daemon=True).start()
+    elif key == "settings":
+        send_tcp_cmd(XGIMI_SETTINGS_JSON, get_active_ip())
+    elif key in KEYS:
+        send_udp(KEYS[key][1], get_active_ip())
+
+def mqtt_listener():
+    while True:
+        try:
+            publish_discovery()
+            proc = subprocess.Popen(
+                ["docker", "exec", "mosquitto", "mosquitto_sub", "-h", "127.0.0.1", "-v", "-t", f"{T_CMD_PREFIX}+"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for line in proc.stdout:
+                parts = line.strip().split(" ", 1)
+                if len(parts) < 1:
+                    continue
+                topic = parts[0]
+                if topic.startswith(T_CMD_PREFIX):
+                    key = topic[len(T_CMD_PREFIX):]
+                    handle_key(key)
+        except Exception as e:
+            print(f"[xgimi] listener err: {e}", flush=True)
+        time.sleep(5)
+
+def main():
+    t = threading.Thread(target=mqtt_listener, daemon=True)
+    t.start()
+    last = None
+    while True:
+        st = is_online(allow_scan=True)
+        if st != last:
+            last = st
+            mqtt_pub(T_ONLINE, "ON" if st else "OFF", retain=True)
+        time.sleep(5)
+
+if __name__ == "__main__":
+    main()

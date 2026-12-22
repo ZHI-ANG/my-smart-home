@@ -1,0 +1,49 @@
+# Copy to ./site_profile.yaml (gitignored) and let your Coding Agent fill it after interviewing you.
+selected_modules:
+  router_openwrt: false
+  audio_hub: true
+  music_assistant: true
+  camera_frigate: false
+  xgimi_remote: false
+  thread_lights: false
+
+router:
+  enabled: true
+  ssh_alias: "smart_router"
+  lan_ip: "192.168.10.1"
+  lan_subnet_cidr: "192.168.10.0/24"
+  upstream_mode: "wireless_repeater_5g"          # or "wired_wan"
+  wifi_country_code: "US"                        # e.g. SG, CN, US, JP
+
+host:
+  user: "{{LINUX_USER}}"
+  uid: 1000
+  lan_ip: "192.168.10.100"
+  net_iface: "eth0"
+  timezone: "UTC"
+  ha_config_dir: "/home/{{LINUX_USER}}/smarthome/homeassistant/config"
+  tailscale_advertise_routes: "192.168.10.0/24"
+
+audio_hub:
+  features:
+    airplay2: true
+    dlna: false                                  # Set true only if you need DLNA
+    bluetooth_inputs: true
+    aux_wired_mode: true
+    pipewire_eq: true
+  room_name: "Bedroom"
+  bluetooth_alias: "Bedroom Audio (BT)"
+  primary_speaker_name: "My Speaker"
+  primary_speaker_bt_mac: "00:11:22:33:44:55"   # Optional if using 3.5mm AUX / USB DAC only
+  analog_sink: "alsa_output.pci-0000_00_1f.3.analog-stereo"
+  analog_aux_port: "analog-output-headphones"
+  analog_spk_port: "analog-output-speaker"
+  default_aux_mode: true                         # true = 3.5mm AUX wired, false = Bluetooth A2DP
+  dlna_uuid: "00000000-0000-4000-8000-000000000001"
+  mqtt_prefix: "smarthome/audio/hub"
+
+music_assistant:
+  enabled: true
+  squeezelite_name: "Bedroom Audio (MA)"
+  squeezelite_mac: "aa:bb:cc:dd:ee:01"
+  enable_netease_proxy: false

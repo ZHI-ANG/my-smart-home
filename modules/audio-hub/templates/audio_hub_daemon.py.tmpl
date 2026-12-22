@@ -1,0 +1,1372 @@
+#!/usr/bin/env python3
+import dbus
+import json
+import math
+import os
+import re
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+BT_MAC = "{{PRIMARY_SPEAKER_BT_MAC}}"
+SINK_NAME = "{{PRIMARY_BT_SINK}}"
+FALLBACK_SINK = "{{ANALOG_SINK}}"
+WAV_PATH = "{{AUDIO_DATA_DIR}}/keepalive.wav"
+STATE_FILE = "{{AUDIO_DATA_DIR}}/.keepalive_enabled"
+MIXER_FILE = "{{AUDIO_DATA_DIR}}/.mixer_state.json"
+OUTPUT_FILE = "{{AUDIO_DATA_DIR}}/.output_state.json"
+EQ_FILE = "{{AUDIO_DATA_DIR}}/.eq_state.json"
+EQ_SINK_NAME = "bedroom_eq_sink"
+EQ_OUT_NODE = "bedroom_eq_out"
+EQ_MIN_DB = -12
+EQ_MAX_DB = 12
+PULSE_INTERVAL = 480
+RECONNECT_INTERVAL = 60
+PAIRING_DURATION = 120
+
+DEVICE_INFO = {
+    "identifiers": ["audio_hub_main"],
+    "name": "{{AUDIO_HUB_NAME}}",
+    "manufacturer": "PipeWire Audio Hub",
+    "model": "Multi-Source DSP Hub (AirPlay 2 / DLNA / BT / AUX)",
+}
+
+T_KA_SET = "smarthome/audio/hub/keepalive/set"
+T_KA_STATE = "smarthome/audio/hub/keepalive/state"
+T_PAIR_SET = "smarthome/audio/hub/pairing/set"
+T_PAIR_STATE = "smarthome/audio/hub/pairing/state"
+T_VOL_SET = "smarthome/audio/hub/volume/set"
+T_VOL_STATE = "smarthome/audio/hub/volume/state"
+T_RESET_CMD = "smarthome/audio/hub/reset/set"
+T_CONN_STATE = "smarthome/audio/hub/connected/state"
+T_BATT_STATE = "smarthome/audio/hub/battery/state"
+T_CHG_STATE = "smarthome/audio/hub/charging/state"
+T_OUT_STATE = "smarthome/audio/hub/output/state"
+T_OUT_JBL_SET = "smarthome/audio/hub/out_jbl/set"
+T_OUT_JBL_STATE = "smarthome/audio/hub/out_jbl/state"
+T_OUT_PC_SET = "smarthome/audio/hub/out_pc/set"
+T_OUT_PC_STATE = "smarthome/audio/hub/out_pc/state"
+T_AUX_SET = "smarthome/audio/hub/aux_mode/set"
+T_AUX_STATE = "smarthome/audio/hub/aux_mode/state"
+T_PC_VOL_SET = "smarthome/audio/hub/pc_volume/set"
+T_PC_VOL_STATE = "smarthome/audio/hub/pc_volume/state"
+T_SRC_STATE = "smarthome/audio/hub/source/state"
+T_NOW_STATE = "smarthome/audio/hub/now_playing/state"
+T_BT_NOW_STATE = "smarthome/audio/hub/bt_now_playing/state"
+T_BT_INPUTS_STATE = "smarthome/audio/hub/bt_inputs/state"
+T_BT_INPUTS_ATTR = "smarthome/audio/hub/bt_inputs/attr"
+T_AP_REMOTE = "smarthome/audio/airplay/remote"
+T_BTLIST_STATE = "smarthome/audio/hub/bt_paired_list/state"
+T_BTLIST_ATTR = "smarthome/audio/hub/bt_paired_list/attr"
+T_BTREM_PREFIX = "smarthome/audio/hub/bt_remove/"
+T_BTCONN_PREFIX = "smarthome/audio/hub/bt_connect/"
+T_BTDISC_PREFIX = "smarthome/audio/hub/bt_disconnect/"
+
+SOURCES = {
+    "ma":      {"label": "音乐 MA",  "vol_icon": "mdi:music",      "mute_icon": "mdi:volume-off"},
+    "airplay": {"label": "AirPlay", "vol_icon": "mdi:cast-audio", "mute_icon": "mdi:volume-off"},
+    "dlna":    {"label": "DLNA",    "vol_icon": "mdi:dlna",       "mute_icon": "mdi:volume-off"},
+    "bt":      {"label": "蓝牙输入", "vol_icon": "mdi:bluetooth",  "mute_icon": "mdi:volume-off"},
+}
+
+GAIN_MIN_DB = -24
+GAIN_MAX_DB = 12
+
+def db_to_pa_pct(db: int) -> int:
+    # PipeWire/PulseAudio uses cubic volume scale: dB = 60 * log10(pct / 100)
+    return max(0, int(round(100.0 * (10.0 ** (db / 60.0)))))
+
+mixer = {k: {"db": 0, "mute": False} for k in SOURCES}
+bt_devices_cfg = {}
+if os.path.exists(MIXER_FILE):
+    try:
+        saved = json.load(open(MIXER_FILE))
+        for k in SOURCES:
+            if k in saved and isinstance(saved[k], dict):
+                if "db" in saved[k]:
+                    mixer[k]["db"] = max(GAIN_MIN_DB, min(GAIN_MAX_DB, int(saved[k]["db"])))
+                else:
+                    old_pct = int(saved[k].get("vol", 100))
+                    mixer[k]["db"] = GAIN_MIN_DB if old_pct <= 0 else max(GAIN_MIN_DB, min(GAIN_MAX_DB, int(round(60.0 * math.log10(old_pct / 100.0)))))
+                mixer[k]["mute"] = bool(saved[k].get("mute", False))
+        for sl, cfg in (saved.get("bt_devices") or {}).items():
+            if isinstance(cfg, dict):
+                bt_devices_cfg[sl] = {
+                    "name": str(cfg.get("name", sl)),
+                    "db": max(GAIN_MIN_DB, min(GAIN_MAX_DB, int(cfg.get("db", 0)))),
+                    "mute": bool(cfg.get("mute", False)),
+                }
+    except Exception:
+        pass
+
+out_cfg = {"jbl": True, "pc": False, "jbl_aux": True}
+if os.path.exists(OUTPUT_FILE):
+    try:
+        saved_o = json.load(open(OUTPUT_FILE))
+        out_cfg["jbl"] = bool(saved_o.get("jbl", True))
+        out_cfg["pc"] = bool(saved_o.get("pc", False))
+        out_cfg["jbl_aux"] = bool(saved_o.get("jbl_aux", True))
+    except Exception:
+        pass
+combine_mod_id = None
+
+eq_cfg = {"enabled": True, "bass": 0, "mid": 0, "treble": 0}
+if os.path.exists(EQ_FILE):
+    try:
+        saved_eq = json.load(open(EQ_FILE))
+        eq_cfg["enabled"] = bool(saved_eq.get("enabled", True))
+        for b in ("bass", "mid", "treble"):
+            eq_cfg[b] = max(EQ_MIN_DB, min(EQ_MAX_DB, int(saved_eq.get(b, 0))))
+    except Exception:
+        pass
+
+def save_eq_cfg():
+    try:
+        with open(EQ_FILE, "w") as f:
+            json.dump(eq_cfg, f)
+    except Exception:
+        pass
+
+def get_eq_node_id():
+    try:
+        r = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5)
+        for o in json.loads(r.stdout):
+            if o.get("info", {}).get("props", {}).get("node.name") == EQ_SINK_NAME:
+                return str(o["id"])
+    except Exception:
+        pass
+    return None
+
+def eq_sink_exists():
+    r = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=5)
+    return EQ_SINK_NAME in r.stdout
+
+def apply_eq():
+    nid = get_eq_node_id()
+    if not nid:
+        return False
+    b = float(eq_cfg["bass"]) if eq_cfg["enabled"] else 0.0
+    m = float(eq_cfg["mid"]) if eq_cfg["enabled"] else 0.0
+    t = float(eq_cfg["treble"]) if eq_cfg["enabled"] else 0.0
+    max_boost = max(0.0, b, m, t)
+    preamp = 10.0 ** (-max_boost / 20.0)
+    param = f'{{ params = [ "eq_preamp:Gain 1" {preamp:.5f} "eq_bass:Gain" {b:.1f} "eq_mid:Gain" {m:.1f} "eq_treble:Gain" {t:.1f} ] }}'
+    r = subprocess.run(["pw-cli", "set-param", nid, "Props", param], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    return r.returncode == 0
+
+def save_out_cfg():
+    try:
+        with open(OUTPUT_FILE, "w") as f:
+            json.dump(out_cfg, f)
+    except Exception:
+        pass
+
+enabled = True
+if os.path.exists(STATE_FILE):
+    try:
+        enabled = open(STATE_FILE).read().strip().upper() != "OFF"
+    except Exception:
+        pass
+
+pairing_until = 0.0
+known_paired_macs = {}  # mac_slug -> (mac, name)
+_last_bt_paired_json = None
+ap_artist = ""
+ap_title = ""
+ap_active = False
+applied_sink_inputs = {}
+_last_bt_inputs_json = None  # sink_input_id -> (vol, mute)
+
+def save_mixer():
+    try:
+        out = {k: mixer[k] for k in SOURCES}
+        out["bt_devices"] = bt_devices_cfg
+        with open(MIXER_FILE, "w") as f:
+            json.dump(out, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+def mqtt_pub(topic, payload, retain=True):
+    cmd = ["docker", "exec", "mosquitto", "mosquitto_pub", "-h", "127.0.0.1", "-t", topic, "-m", str(payload)]
+    if retain:
+        cmd.append("-r")
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+
+def read_jbl_battery():
+    """Query {{PRIMARY_SPEAKER_NAME}} battery % and charging state via Harman L2CAP PSM 31 ATT protocol."""
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        sock.settimeout(2.5)
+        sock.connect((BT_MAC, 31))
+        sock.send(struct.pack("<BH", 0x02, 247))
+        sock.recv(512)
+        sock.send(struct.pack("<BHH", 0x12, 0x0214, 0x0001))
+        sock.recv(512)
+        sock.send(struct.pack("<BH", 0x12, 0x0222) + bytes.fromhex("aa1100"))
+        for _ in range(12):
+            pkt = sock.recv(512)
+            if len(pkt) >= 9 and pkt[0] == 0x1b:
+                pl = pkt[3:]
+                # aa 12 03 00 44 <val> -> bit 7 = charging, bits 0..6 = percentage
+                if len(pl) >= 6 and pl[0] == 0xaa and pl[1] == 0x12 and pl[4] == 0x44:
+                    raw = pl[5]
+                    charging = bool(raw & 0x80)
+                    pct = raw & 0x7f
+                    if 0 <= pct <= 100:
+                        return pct, charging
+    except Exception:
+        return None
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return None
+
+def is_bt_connected():
+    r = subprocess.run(["bluetoothctl", "info", BT_MAC], capture_output=True, text=True, timeout=5)
+    return "Connected: yes" in r.stdout
+
+def read_all_bt_avrcp():
+    """Return dict of mac_slug -> (status, 'Artist - Title') via native D-Bus UTF-8."""
+    res = {}
+    try:
+        bus = dbus.SystemBus()
+        om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+        objs = om.GetManagedObjects()
+        primary_slug = BT_MAC.replace(":", "").lower()
+        for path, ifaces in objs.items():
+            if "org.bluez.MediaPlayer1" not in ifaces:
+                continue
+            m = re.search(r"/dev_([0-9A-Fa-f_]{17})/player", str(path))
+            if not m:
+                continue
+            slug = m.group(1).replace("_", "").lower()
+            if slug == primary_slug:
+                continue
+            mp = ifaces["org.bluez.MediaPlayer1"]
+            st = str(mp.get("Status", "")).lower()
+            track = mp.get("Track") or {}
+            title = str(track.get("Title", "")).strip()
+            artist = str(track.get("Artist", "")).strip()
+            if title.lower() in ("not provided", "unknown", "none"):
+                title = ""
+            if artist.lower() in ("not provided", "unknown", "none"):
+                artist = ""
+            lbl = f"{artist} - {title}".strip(" -") if (artist and title) else (title or artist)
+            res[slug] = (st, lbl)
+    except Exception:
+        pass
+    return res
+
+def read_bt_avrcp_now_playing():
+    for _slug, (st, lbl) in read_all_bt_avrcp().items():
+        if lbl:
+            return lbl
+    return ""
+
+def get_paired_devices():
+    r = subprocess.run(["bluetoothctl", "devices", "Paired"], capture_output=True, text=True, timeout=5)
+    devs = {}
+    for line in r.stdout.splitlines():
+        m = re.match(r"^Device\s+([0-9A-F:]{17})\s+(.+)$", line.strip())
+        if not m:
+            continue
+        mac, name = m.group(1).upper(), m.group(2).strip()
+        if mac == BT_MAC.upper():
+            continue  # Protect primary {{PRIMARY_SPEAKER_NAME}}
+        slug = mac.replace(":", "").lower()
+        devs[slug] = (mac, name)
+    return devs
+
+def render_bluetooth_dashboard(devs):
+    """Render clean phone-style Bluetooth settings dashboard (/config/dashboards/bluetooth.yaml)."""
+    # Build YAML in container using PyYAML via stdin
+    payload = json.dumps({"devs": [{"slug": sl, "mac": mac, "name": name} for sl, (mac, name) in devs.items()]}, ensure_ascii=False)
+    py_code = r"""
+import json, sys, yaml
+
+data = json.load(sys.stdin)
+devs = data["devs"]
+reg = json.load(open("/config/.storage/core.entity_registry"))
+uid_to_eid = {e.get("unique_id"): e["entity_id"] for e in reg["data"]["entities"]}
+
+LANGS = ["中文", "日本語", "English"]
+T = {
+    "中文": (
+        "迷你主机蓝牙配对",
+        "允许新设备配对（2分钟）",
+        "已配对设备（点击移除）",
+        "无其他已配对设备",
+        "确定要移除蓝牙设备 {name} 吗？",
+        "**迷你主机蓝牙中枢（{{HOST_NAME}}）**\n- 蓝牙广播名称：`Bedroom Audio (BT)`\n- 用途：接收极米投影仪/手机等设备的蓝牙音频输入（自动汇入「音响」中枢），并管理小主机已配对的蓝牙外设。\n- 注：主输出音箱 **{{PRIMARY_SPEAKER_NAME}}** 已受保护，不会出现在下方移除列表中。",
+    ),
+    "日本語": (
+        "ミニPC Bluetooth ペアリング",
+        "新規ペアリング許可（2分間）",
+        "ペアリング済みデバイス（タップで削除）",
+        "他のデバイスなし",
+        "Bluetooth機器「{name}」を削除しますか？",
+        "**ミニPC Bluetooth ハブ（{{HOST_NAME}}）**\n- Bluetooth 名：`Bedroom Audio (BT)`\n- 用途：XGIMI プロジェクターやスマホ等の Bluetooth 音声入力受信（「音响」ハブへ自動ルーティング）と周辺機器管理。\n- 注：メイン出力 **{{PRIMARY_SPEAKER_NAME}}** は保護されており、削除一覧には表示されません。",
+    ),
+    "English": (
+        "Mini PC Bluetooth Pairing",
+        "Allow New Pairing (2m)",
+        "Paired Devices (Tap to Remove)",
+        "No other paired devices",
+        "Remove Bluetooth device {name}?",
+        "**Mini PC Bluetooth Hub ({{HOST_NAME}})**\n- Broadcast Name: `Bedroom Audio (BT)`\n- Purpose: Receive Bluetooth audio input (e.g. XGIMI projector) into the Audio Hub and manage paired peripherals.\n- Note: Primary speaker **{{PRIMARY_SPEAKER_NAME}}** is protected and excluded from removal.",
+    ),
+}
+
+def lang_picker():
+    return {
+        "type": "entities",
+        "show_header_toggle": False,
+        "entities": [{"entity": "input_select.dashboard_language", "name": "语言 / 言語 / Language"}],
+    }
+
+def cond(lang, card):
+    return {
+        "type": "conditional",
+        "conditions": [{"condition": "state", "entity": "input_select.dashboard_language", "state": lang}],
+        "card": card,
+    }
+
+cards = [lang_picker()]
+for lang in LANGS:
+    t_pair_card, t_pair_sw, t_dev_card, t_empty, t_confirm, t_desc = T[lang]
+    dev_rows = []
+    missing = 0
+    for d in devs:
+        eid = uid_to_eid.get(f"audio_hub_bt_rm_{d["slug"]}")
+        if not eid:
+            missing += 1
+            continue
+        dev_rows.append({
+            "entity": eid,
+            "name": d["name"],
+            "secondary_info": "none",
+            "icon": "mdi:bluetooth",
+            "tap_action": {
+                "action": "perform-action",
+                "perform_action": "button.press",
+                "target": {"entity_id": eid},
+                "confirmation": {"text": t_confirm.format(name=d["name"])},
+            },
+        })
+    dev_card = (
+        {"type": "entities", "title": t_dev_card, "show_header_toggle": False, "entities": dev_rows}
+        if dev_rows
+        else {"type": "markdown", "title": t_dev_card, "content": t_empty}
+    )
+    cards.append(cond(lang, {
+        "type": "vertical-stack",
+        "cards": [
+            {
+                "type": "markdown",
+                "content": t_desc,
+            },
+            {
+                "type": "entities",
+                "title": t_pair_card,
+                "show_header_toggle": False,
+                "entities": [{"entity": "switch.audio_hub_bt_pairing", "name": t_pair_sw}],
+            },
+            dev_card,
+        ],
+    }))
+
+doc = {
+    "title": "蓝牙",
+    "views": [{"title": "Bluetooth", "path": "devices", "icon": "mdi:bluetooth", "cards": cards}],
+}
+with open("/config/dashboards/bluetooth.yaml", "w") as f:
+    yaml.safe_dump(doc, f, allow_unicode=True, sort_keys=False)
+print(f"MISSING={missing}")
+"""
+    r = subprocess.run(
+        ["docker", "exec", "-i", "homeassistant", "python3", "-c", py_code],
+        input=payload,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    return r.returncode == 0 and "MISSING=0" in (r.stdout or "")
+
+def _guess_bt_icon(mac: str, name: str) -> str:
+    nl = (name or "").lower()
+    if any(k in nl for k in ("z9x", "xgimi", "极米", "projector", "tv")):
+        return "mdi:projector"
+    if any(k in nl for k in ("iphone", "xiaomi", "redmi", "pixel", "galaxy", "phone", "huawei", "oppo", "vivo")):
+        return "mdi:cellphone"
+    if any(k in nl for k in ("mouse", "mx ", "vertical", "master", "trackpad")):
+        return "mdi:mouse"
+    if any(k in nl for k in ("keyboard", "keychron", "hhkb")):
+        return "mdi:keyboard"
+    if any(k in nl for k in ("airpods", "buds", "headphone", "jbl", "bose", "sony", "speaker", "audio", "edifier")):
+        return "mdi:headphones"
+    try:
+        r = subprocess.run(["bluetoothctl", "info", mac], capture_output=True, text=True, timeout=3)
+        for ln in r.stdout.splitlines():
+            if "Icon:" in ln:
+                ic = ln.split(":", 1)[1].strip().lower()
+                if "phone" in ic:
+                    return "mdi:cellphone"
+                if "mouse" in ic:
+                    return "mdi:mouse"
+                if "keyboard" in ic:
+                    return "mdi:keyboard"
+                if "audio" in ic or "headset" in ic:
+                    return "mdi:headphones"
+    except Exception:
+        pass
+    return "mdi:bluetooth"
+
+def get_connected_macs():
+    r = subprocess.run(["bluetoothctl", "devices", "Connected"], capture_output=True, text=True, timeout=5)
+    out = set()
+    for line in r.stdout.splitlines():
+        m = re.match(r"^Device\s+([0-9A-F:]{17})\s+", line.strip())
+        if m:
+            out.add(m.group(1).upper())
+    return out
+
+def sync_paired_entities(force=False):
+    global known_paired_macs, _last_bt_paired_json
+    devs = get_paired_devices()
+    conn_macs = get_connected_macs()
+    items = []
+    for slug, (mac, name) in devs.items():
+        items.append({
+            "slug": slug,
+            "mac": mac,
+            "name": name,
+            "connected": mac.upper() in conn_macs,
+            "icon": _guess_bt_icon(mac, name),
+        })
+    items.sort(key=lambda x: (not x["connected"], x["name"].lower()))
+    attr_json = json.dumps({"devices": items}, ensure_ascii=False)
+    if force or attr_json != _last_bt_paired_json:
+        _last_bt_paired_json = attr_json
+        mqtt_pub(T_BTLIST_STATE, str(len(items)), retain=True)
+        mqtt_pub(T_BTLIST_ATTR, attr_json, retain=True)
+    # Clean up any legacy per-device button discovery entries
+    for old_slug in set(known_paired_macs.keys()) | set(devs.keys()):
+        if force:
+            mqtt_pub(f"homeassistant/button/audio_hub_bt_rm_{old_slug}/config", "", retain=True)
+    known_paired_macs = devs
+
+def _slug_to_mac(slug: str):
+    slug = (slug or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{12}", slug):
+        return ":".join(slug[i:i+2].upper() for i in range(0, 12, 2))
+    info = known_paired_macs.get(slug)
+    return info[0].upper() if info else None
+
+def connect_bt_by_slug(slug: str):
+    mac = _slug_to_mac(slug)
+    if not mac or mac == BT_MAC.upper():
+        return
+    def _do():
+        r = subprocess.run(["bluetoothctl", "connect", mac], capture_output=True, text=True, timeout=12)
+        print(f"[bt] connect {mac} rc={r.returncode} out={r.stdout.strip()}", flush=True)
+        sync_paired_entities(force=True)
+    threading.Thread(target=_do, daemon=True).start()
+
+def disconnect_bt_by_slug(slug: str):
+    mac = _slug_to_mac(slug)
+    if not mac or mac == BT_MAC.upper():
+        return
+    def _do():
+        r = subprocess.run(["bluetoothctl", "disconnect", mac], capture_output=True, text=True, timeout=8)
+        print(f"[bt] disconnect {mac} rc={r.returncode} out={r.stdout.strip()}", flush=True)
+        sync_paired_entities(force=True)
+    threading.Thread(target=_do, daemon=True).start()
+
+def remove_bt_by_slug(slug):
+    mac = _slug_to_mac(slug)
+    if not mac or mac == BT_MAC.upper():
+        return
+    subprocess.run(["bluetoothctl", "disconnect", mac], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+    r = subprocess.run(["bluetoothctl", "remove", mac], capture_output=True, text=True, timeout=8)
+    print(f"[bt] remove {mac} rc={r.returncode} out={r.stdout.strip()}", flush=True)
+    sync_paired_entities(force=True)
+
+def get_sink_state():
+    r = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=5)
+    for line in r.stdout.splitlines():
+        if SINK_NAME in line:
+            parts = line.split()
+            return parts[-1] if parts else "UNKNOWN"
+    return None
+
+# True perceptual linear-in-dB mapping for JBL output:
+# UI 1..100% maps linearly to -36 dB .. -6 dB (0.3 dB per 1% step),
+# avoiding double-attenuation on PipeWire's cubic volume scale (dB = 60*log10(hw/100)).
+JBL_MIN_DB = -36.0
+JBL_MAX_DB = -6.0
+
+def ui_to_hw(ui):
+    ui = max(0.0, min(100.0, float(ui)))
+    if ui <= 0.0:
+        return 0
+    db = JBL_MIN_DB + (JBL_MAX_DB - JBL_MIN_DB) * (ui / 100.0)
+    return max(1, min(80, int(round(100.0 * (10.0 ** (db / 60.0))))))
+
+def hw_to_ui(hw):
+    hw = max(0.0, float(hw))
+    if hw <= 0.0:
+        return 0
+    db = 60.0 * math.log10(hw / 100.0)
+    if db <= JBL_MIN_DB:
+        return 1
+    if db >= JBL_MAX_DB:
+        return 100
+    return int(round(100.0 * (db - JBL_MIN_DB) / (JBL_MAX_DB - JBL_MIN_DB)))
+
+def unload_combine_sink():
+    global combine_mod_id
+    r = subprocess.run(["pactl", "list", "short", "modules"], capture_output=True, text=True, timeout=5)
+    for line in r.stdout.splitlines():
+        if "sink_name=dual_output" in line:
+            mid = line.split()[0]
+            subprocess.run(["pactl", "unload-module", mid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    combine_mod_id = None
+
+def ensure_combine_sink():
+    global combine_mod_id
+    r = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=5)
+    if "dual_output" in r.stdout:
+        return "dual_output"
+    res = subprocess.run(
+        ["pactl", "load-module", "module-combine-sink", "sink_name=dual_output", f"slaves={SINK_NAME},{FALLBACK_SINK}"],
+        capture_output=True, text=True, timeout=5
+    )
+    if res.returncode == 0 and res.stdout.strip().isdigit():
+        combine_mod_id = res.stdout.strip()
+        return "dual_output"
+    return SINK_NAME
+
+def move_all_inputs_to(target_sink):
+    use_eq = eq_sink_exists()
+    r = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=5)
+    for block in r.stdout.split("Sink Input #")[1:]:
+        sid = block.splitlines()[0].strip()
+        if not sid.isdigit():
+            continue
+        node_m = re.search(r'node\.name = "([^"]+)"', block)
+        node = node_m.group(1) if node_m else ""
+        if "dual_output" in node or "combine" in node.lower():
+            continue
+        if use_eq:
+            if node == EQ_OUT_NODE:
+                subprocess.run(["pactl", "move-sink-input", sid, target_sink], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            else:
+                subprocess.run(["pactl", "move-sink-input", sid, EQ_SINK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        else:
+            subprocess.run(["pactl", "move-sink-input", sid, target_sink], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    if use_eq:
+        subprocess.run(["pactl", "set-default-sink", EQ_SINK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+def set_aux_mode(on: bool):
+    out_cfg["jbl_aux"] = bool(on)
+    save_out_cfg()
+    mqtt_pub(T_AUX_STATE, "ON" if out_cfg["jbl_aux"] else "OFF", retain=True)
+    if out_cfg["jbl_aux"]:
+        subprocess.run(["bluetoothctl", "disconnect", BT_MAC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        subprocess.run(["pactl", "set-sink-port", FALLBACK_SINK, "analog-output-headphones"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    else:
+        subprocess.run(["pactl", "set-sink-port", FALLBACK_SINK, "analog-output-speaker"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        threading.Thread(
+            target=lambda: subprocess.run(["bluetoothctl", "connect", BT_MAC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12),
+            daemon=True,
+        ).start()
+    lbl = apply_output_routing()
+    mqtt_pub(T_OUT_STATE, lbl, retain=True)
+    vol = get_volume_pct()
+    if vol is not None:
+        mqtt_pub(T_VOL_STATE, str(vol), retain=True)
+
+def apply_output_routing():
+    if out_cfg.get("jbl_aux"):
+        unload_combine_sink()
+        subprocess.run(["pactl", "set-sink-port", FALLBACK_SINK, "analog-output-headphones"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if out_cfg["jbl"]:
+            subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["pactl", "set-default-sink", FALLBACK_SINK], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            move_all_inputs_to(FALLBACK_SINK)
+            return "{{PRIMARY_SPEAKER_NAME}} (3.5mm AUX)"
+        else:
+            subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return "已静音 (JBL AUX 已关闭)"
+
+    subprocess.run(["pactl", "set-sink-port", FALLBACK_SINK, "analog-output-speaker"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    jbl_avail = get_sink_state() is not None
+    use_jbl = out_cfg["jbl"] and jbl_avail
+    use_pc = out_cfg["pc"]
+
+    if use_jbl and use_pc:
+        target = ensure_combine_sink()
+        subprocess.run(["pactl", "set-sink-mute", SINK_NAME, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-default-sink", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        move_all_inputs_to(target)
+        return "JBL + 迷你主机 (双输出)"
+    elif use_jbl:
+        unload_combine_sink()
+        subprocess.run(["pactl", "set-sink-mute", SINK_NAME, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-default-sink", SINK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        move_all_inputs_to(SINK_NAME)
+        return "{{PRIMARY_SPEAKER_NAME}} (蓝牙)"
+    elif use_pc:
+        unload_combine_sink()
+        if jbl_avail:
+            subprocess.run(["pactl", "set-sink-mute", SINK_NAME, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-default-sink", FALLBACK_SINK], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        move_all_inputs_to(FALLBACK_SINK)
+        return "迷你主机 (内置扬声器)"
+    else:
+        unload_combine_sink()
+        if jbl_avail:
+            subprocess.run(["pactl", "set-sink-mute", SINK_NAME, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["pactl", "set-sink-mute", FALLBACK_SINK, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return "已静音 (无勾选输出)" if jbl_avail or not out_cfg["jbl"] else "JBL 离线 (未勾选小主机)"
+
+def get_output_label():
+    if out_cfg.get("jbl_aux"):
+        return "{{PRIMARY_SPEAKER_NAME}} (3.5mm AUX)" if out_cfg["jbl"] else "已静音 (JBL AUX 已关闭)"
+    jbl_avail = get_sink_state() is not None
+    use_jbl = out_cfg["jbl"] and jbl_avail
+    use_pc = out_cfg["pc"]
+    if use_jbl and use_pc:
+        return "JBL + 迷你主机 (双输出)"
+    if use_jbl:
+        return "{{PRIMARY_SPEAKER_NAME}} (蓝牙)"
+    if use_pc:
+        return "迷你主机 (内置扬声器)"
+    return "已静音 (无勾选输出)" if jbl_avail or not out_cfg["jbl"] else "JBL 离线 (未勾选小主机)"
+
+def get_hw_volume_pct(sink=SINK_NAME):
+    r = subprocess.run(["pactl", "get-sink-volume", sink], capture_output=True, text=True, timeout=5)
+    m = re.search(r"(\d+)%", r.stdout)
+    return int(m.group(1)) if m else None
+
+def get_volume_pct():
+    if out_cfg.get("jbl_aux"):
+        hw = get_hw_volume_pct(FALLBACK_SINK)
+        return pc_hw_to_ui(hw) if hw is not None else None
+    if get_sink_state() is None:
+        return None
+    hw = get_hw_volume_pct(SINK_NAME)
+    return hw_to_ui(hw) if hw is not None else None
+
+def set_volume_pct(ui_pct):
+    ui_pct = max(0, min(100, int(round(ui_pct))))
+    if out_cfg.get("jbl_aux"):
+        target_hw = pc_ui_to_hw(ui_pct)
+        cur_hw = get_hw_volume_pct(FALLBACK_SINK)
+        if cur_hw is not None and target_hw - cur_hw > 10:
+            steps = 4
+            for i in range(1, steps + 1):
+                v = int(round(cur_hw + (target_hw - cur_hw) * i / steps))
+                subprocess.run(["pactl", "set-sink-volume", FALLBACK_SINK, f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                time.sleep(0.06)
+        else:
+            subprocess.run(["pactl", "set-sink-volume", FALLBACK_SINK, f"{target_hw}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        mqtt_pub(T_VOL_STATE, str(ui_pct), retain=True)
+        return
+    if get_sink_state() is None:
+        return
+    target_hw = ui_to_hw(ui_pct)
+    cur_hw = get_hw_volume_pct(SINK_NAME)
+    if cur_hw is not None and target_hw - cur_hw > 10:
+        steps = 4
+        for i in range(1, steps + 1):
+            v = int(round(cur_hw + (target_hw - cur_hw) * i / steps))
+            subprocess.run(["pactl", "set-sink-volume", SINK_NAME, f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            time.sleep(0.08)
+    else:
+        subprocess.run(["pactl", "set-sink-volume", SINK_NAME, f"{target_hw}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    mqtt_pub(T_VOL_STATE, str(ui_pct), retain=True)
+
+PC_MIN_DB = -36.0
+PC_MAX_DB = 0.0
+
+def pc_ui_to_hw(ui):
+    ui = max(0.0, min(100.0, float(ui)))
+    if ui <= 0.0:
+        return 0
+    db = PC_MIN_DB + (PC_MAX_DB - PC_MIN_DB) * (ui / 100.0)
+    return max(1, min(100, int(round(100.0 * (10.0 ** (db / 60.0))))))
+
+def pc_hw_to_ui(hw):
+    hw = max(0.0, float(hw))
+    if hw <= 0.0:
+        return 0
+    db = 60.0 * math.log10(hw / 100.0)
+    if db <= PC_MIN_DB:
+        return 1
+    if db >= PC_MAX_DB:
+        return 100
+    return int(round(100.0 * (db - PC_MIN_DB) / (PC_MAX_DB - PC_MIN_DB)))
+
+def get_pc_volume_pct():
+    hw = get_hw_volume_pct(FALLBACK_SINK)
+    return pc_hw_to_ui(hw) if hw is not None else None
+
+def set_pc_volume_pct(pct):
+    pct = max(0, min(100, int(round(pct))))
+    hw = pc_ui_to_hw(pct)
+    subprocess.run(["pactl", "set-sink-volume", FALLBACK_SINK, f"{hw}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    mqtt_pub(T_PC_VOL_STATE, str(pct), retain=True)
+
+def inspect_and_sync_sink_inputs(force=False):
+    global applied_sink_inputs
+    r = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=5)
+    active = []
+    paused = []
+    seen_ids = set()
+    live_bt_devs = {}
+    blocks = re.split(r"(?=^Sink Input #)", r.stdout, flags=re.M)
+    for b in blocks:
+        m_id = re.match(r"^Sink Input #(\d+)", b)
+        if not m_id:
+            continue
+        sid = m_id.group(1)
+        seen_ids.add(sid)
+        corked = "Corked: yes" in b
+        node_m = re.search(r"node\.name = \"([^\"]+)\"", b)
+        app_m = re.search(r"application\.name = \"([^\"]+)\"", b)
+        media_m = re.search(r"media\.name = \"([^\"]+)\"", b)
+        node = node_m.group(1) if node_m else ""
+        app = app_m.group(1) if app_m else ""
+        media = media_m.group(1) if media_m else ""
+
+        src_key = None
+        if "squeezelite" in node.lower() or "squeezelite" in app.lower():
+            src_key = "ma"
+            label = "Music Assistant"
+        elif "Shairport Sync" in node or "Shairport Sync" in app:
+            src_key = "airplay"
+            label = "AirPlay 2"
+        elif "gmediarender" in node.lower() or "gmediarender" in app.lower():
+            src_key = "dlna"
+            label = "DLNA"
+        elif node.startswith("bluez_input."):
+            m_mac = re.match(r"bluez_input\.([0-9A-Fa-f_]{17})", node)
+            bt_slug = m_mac.group(1).replace("_", "").lower() if m_mac else "unknown"
+            c_m = re.search(r"\(codec ([^)]+)\)", media)
+            bt_codec = c_m.group(1).strip() if c_m else "BT"
+            clean = re.sub(r"\s*\(codec [^)]+\)\s*$", "", media).strip() or bt_slug
+            if bt_slug not in bt_devices_cfg:
+                bt_devices_cfg[bt_slug] = {"name": clean, "db": 0, "mute": False}
+                save_mixer()
+            elif bt_devices_cfg[bt_slug]["name"] != clean:
+                bt_devices_cfg[bt_slug]["name"] = clean
+                save_mixer()
+            src_key = f"bt:{bt_slug}"
+            label = f"蓝牙: {clean}"
+            live_bt_devs[bt_slug] = {"slug": bt_slug, "name": clean, "codec": bt_codec, "corked": corked}
+        elif node == EQ_OUT_NODE or "dual_output" in node or "paplay" in app or "keepalive" in media:
+            continue
+        else:
+            label = app or node or "其他音频"
+
+        if src_key:
+            prev = applied_sink_inputs.get(sid)
+            if src_key.startswith("bt:"):
+                _bsl = src_key[3:]
+                des_db = bt_devices_cfg[_bsl]["db"]
+                des_mute = bt_devices_cfg[_bsl]["mute"]
+            else:
+                des_db = mixer[src_key]["db"]
+                des_mute = mixer[src_key]["mute"]
+            if force == "vol" or prev is None or prev[0] != des_db:
+                # For DLNA (gmediarender manages its own client volume), only override volume when HA gain is non-zero or explicitly changed
+                if True:
+                    pa_pct = db_to_pa_pct(des_db)
+                    subprocess.run(["pactl", "set-sink-input-volume", sid, f"{pa_pct}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if force or prev is None or prev[1] != des_mute:
+                subprocess.run(["pactl", "set-sink-input-mute", sid, "1" if des_mute else "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            applied_sink_inputs[sid] = (des_db, des_mute)
+
+        is_muted = bool(src_key and (bt_devices_cfg[src_key[3:]]["mute"] if src_key.startswith("bt:") else mixer[src_key]["mute"]))
+        if is_muted:
+            if f"{label}(已禁用)" not in paused:
+                paused.append(f"{label}(已禁用)")
+        elif corked:
+            if label not in paused:
+                paused.append(label)
+        else:
+            if label not in active:
+                active.append(label)
+
+    # Clean up stale sink input IDs
+    for sid in list(applied_sink_inputs.keys()):
+        if sid not in seen_ids:
+            applied_sink_inputs.pop(sid, None)
+
+    avrcp_map = read_all_bt_avrcp() if live_bt_devs else {}
+    bt_list_payload = []
+    for sl, info in sorted(live_bt_devs.items(), key=lambda kv: kv[1]["name"]):
+        cfg = bt_devices_cfg.get(sl, {"name": info["name"], "db": 0, "mute": False})
+        av_st, av_lbl = avrcp_map.get(sl, ("", ""))
+        bt_list_payload.append({
+            "slug": sl,
+            "name": cfg["name"],
+            "codec": info["codec"],
+            "on": not cfg["mute"],
+            "db": cfg["db"],
+            "active": (not cfg["mute"]) and (not info["corked"]),
+            "now_playing": av_lbl,
+            "avrcp_status": av_st,
+        })
+    global _last_bt_inputs_json
+    bt_json = json.dumps({"devices": bt_list_payload}, ensure_ascii=False)
+    if bt_json != _last_bt_inputs_json or force:
+        _last_bt_inputs_json = bt_json
+        mqtt_pub(T_BT_INPUTS_STATE, str(len(bt_list_payload)), retain=True)
+        mqtt_pub(T_BT_INPUTS_ATTR, bt_json, retain=True)
+
+    if active:
+        return " + ".join(active)
+    if paused:
+        return "待机 (" + ", ".join(paused) + ")"
+    return "空闲"
+
+def set_pairing_mode(on):
+    global pairing_until
+    if on:
+        pairing_until = time.time() + PAIRING_DURATION
+        subprocess.run(["systemctl", "--user", "stop", "bt-auto-agent.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run([
+            "systemd-run", "--user", "--unit=bt-auto-agent",
+            "--property=StandardOutput=file:/tmp/bt_agent.log",
+            "--property=StandardError=file:/tmp/bt_agent.log",
+            "/usr/bin/python3", "{{AUDIO_DATA_DIR}}/bt_auto_agent.py",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["bluetoothctl", "discoverable-timeout", str(PAIRING_DURATION)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["bluetoothctl", "discoverable", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["bluetoothctl", "pairable", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        mqtt_pub(T_PAIR_STATE, "ON", retain=True)
+    else:
+        pairing_until = 0.0
+        subprocess.run(["bluetoothctl", "discoverable", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["systemctl", "--user", "stop", "bt-auto-agent.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        mqtt_pub(T_PAIR_STATE, "OFF", retain=True)
+
+def reset_jbl_audio():
+    if get_sink_state() is not None:
+        subprocess.run(["pactl", "suspend-sink", SINK_NAME, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        time.sleep(1)
+        subprocess.run(["pactl", "suspend-sink", SINK_NAME, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    else:
+        subprocess.run(["bluetoothctl", "connect", BT_MAC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+def publish_discovery():
+    global known_paired_macs
+    entities = [
+        ("homeassistant/switch/audio_hub_keepalive/config", {
+            "name": "JBL 音箱防休眠",
+            "unique_id": "audio_hub_keepalive",
+            "command_topic": T_KA_SET,
+            "state_topic": T_KA_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:speaker-wireless",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/switch/audio_hub_bt_pairing/config", {
+            "name": "蓝牙允许配对（2分钟）",
+            "unique_id": "audio_hub_bt_pairing",
+            "command_topic": T_PAIR_SET,
+            "state_topic": T_PAIR_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:bluetooth-connect",
+            "entity_category": "config",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/number/audio_hub_volume/config", {
+            "name": "JBL 音量",
+            "unique_id": "audio_hub_volume",
+            "command_topic": T_VOL_SET,
+            "state_topic": T_VOL_STATE,
+            "min": 0,
+            "max": 100,
+            "step": 2,
+            "unit_of_measurement": "%",
+            "mode": "slider",
+            "icon": "mdi:volume-high",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/button/audio_hub_reset/config", {
+            "name": "重置蓝牙音频通道",
+            "unique_id": "audio_hub_reset",
+            "command_topic": T_RESET_CMD,
+            "payload_press": "PRESS",
+            "icon": "mdi:restart",
+            "device": DEVICE_INFO,
+        }),
+
+        ("homeassistant/sensor/audio_hub_battery/config", {
+            "name": "JBL 电量",
+            "unique_id": "audio_hub_battery",
+            "state_topic": T_BATT_STATE,
+            "unit_of_measurement": "%",
+            "device_class": "battery",
+            "state_class": "measurement",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/binary_sensor/audio_hub_charging/config", {
+            "name": "JBL 充电状态",
+            "unique_id": "audio_hub_charging",
+            "state_topic": T_CHG_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "battery_charging",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/binary_sensor/audio_hub_connected/config", {
+            "name": "JBL 蓝牙连接状态",
+            "unique_id": "audio_hub_connected",
+            "state_topic": T_CONN_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "device_class": "connectivity",
+            "icon": "mdi:bluetooth-audio",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/switch/audio_hub_out_jbl/config", {
+            "name": "输出到 {{PRIMARY_SPEAKER_NAME}}",
+            "unique_id": "audio_hub_out_jbl",
+            "command_topic": T_OUT_JBL_SET,
+            "state_topic": T_OUT_JBL_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:speaker-wireless",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/switch/audio_hub_aux_mode/config", {
+            "name": "JBL 有线模式 (AUX)",
+            "unique_id": "audio_hub_aux_mode",
+            "command_topic": T_AUX_SET,
+            "state_topic": T_AUX_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:audio-input-stereo-minijack",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/switch/audio_hub_out_pc/config", {
+            "name": "输出到 迷你主机",
+            "unique_id": "audio_hub_out_pc",
+            "command_topic": T_OUT_PC_SET,
+            "state_topic": T_OUT_PC_STATE,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:desktop-classic",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/number/audio_hub_pc_volume/config", {
+            "name": "迷你主机音量",
+            "unique_id": "audio_hub_pc_volume",
+            "command_topic": T_PC_VOL_SET,
+            "state_topic": T_PC_VOL_STATE,
+            "min": 0,
+            "max": 100,
+            "step": 2,
+            "unit_of_measurement": "%",
+            "mode": "slider",
+            "icon": "mdi:volume-medium",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_active_output/config", {
+            "name": "当前输出端",
+            "unique_id": "audio_hub_active_output",
+            "state_topic": T_OUT_STATE,
+            "icon": "mdi:speaker",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_source/config", {
+            "name": "音频输入源",
+            "unique_id": "audio_hub_source",
+            "state_topic": T_SRC_STATE,
+            "icon": "mdi:import",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_now_playing/config", {
+            "name": "正在播放",
+            "unique_id": "audio_hub_now_playing",
+            "state_topic": T_NOW_STATE,
+            "icon": "mdi:music-note",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_bt_now_playing/config", {
+            "name": "蓝牙正在播放",
+            "unique_id": "audio_hub_bt_now_playing",
+            "state_topic": T_BT_NOW_STATE,
+            "icon": "mdi:bluetooth-audio",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_bt_inputs/config", {
+            "name": "蓝牙输入设备",
+            "unique_id": "audio_hub_bt_inputs",
+            "state_topic": T_BT_INPUTS_STATE,
+            "json_attributes_topic": T_BT_INPUTS_ATTR,
+            "icon": "mdi:bluetooth-audio",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/sensor/audio_hub_bt_paired_list/config", {
+            "name": "已配对蓝牙设备",
+            "unique_id": "audio_hub_bt_paired_list",
+            "state_topic": T_BTLIST_STATE,
+            "json_attributes_topic": T_BTLIST_ATTR,
+            "icon": "mdi:bluetooth",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/button/audio_hub_ap_prev/config", {
+            "name": "AirPlay 上一首",
+            "unique_id": "audio_hub_ap_prev",
+            "command_topic": T_AP_REMOTE,
+            "payload_press": "previtem",
+            "icon": "mdi:skip-previous",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/button/audio_hub_ap_playpause/config", {
+            "name": "AirPlay 播放/暂停",
+            "unique_id": "audio_hub_ap_playpause",
+            "command_topic": T_AP_REMOTE,
+            "payload_press": "playpause",
+            "icon": "mdi:play-pause",
+            "device": DEVICE_INFO,
+        }),
+        ("homeassistant/button/audio_hub_ap_next/config", {
+            "name": "AirPlay 下一首",
+            "unique_id": "audio_hub_ap_next",
+            "command_topic": T_AP_REMOTE,
+            "payload_press": "nextitem",
+            "icon": "mdi:skip-next",
+            "device": DEVICE_INFO,
+        }),
+    ]
+
+    entities.append(("homeassistant/switch/audio_hub_eq_enable/config", {
+        "name": "均衡器 EQ 开关",
+        "unique_id": "audio_hub_eq_enable",
+        "command_topic": "smarthome/audio/hub/eq/enable/set",
+        "state_topic": "smarthome/audio/hub/eq/enable/state",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:equalizer",
+        "device": DEVICE_INFO,
+    }))
+    for bk, blabel in (("bass", "EQ 低音 100Hz"), ("mid", "EQ 中音 1kHz"), ("treble", "EQ 高音 8kHz")):
+        entities.append((f"homeassistant/number/audio_hub_eq_{bk}/config", {
+            "name": blabel,
+            "unique_id": f"audio_hub_eq_{bk}",
+            "command_topic": f"smarthome/audio/hub/eq/{bk}/set",
+            "state_topic": f"smarthome/audio/hub/eq/{bk}/state",
+            "min": EQ_MIN_DB,
+            "max": EQ_MAX_DB,
+            "step": 1,
+            "unit_of_measurement": "dB",
+            "mode": "slider",
+            "icon": "mdi:tune-vertical",
+            "device": DEVICE_INFO,
+        }))
+
+    for k, meta in SOURCES.items():
+        entities.append((f"homeassistant/number/audio_hub_src_{k}_vol/config", {
+            "name": f"{meta["label"]} 增益",
+            "unique_id": f"audio_hub_src_{k}_vol",
+            "command_topic": f"smarthome/audio/hub/src/{k}/vol/set",
+            "state_topic": f"smarthome/audio/hub/src/{k}/vol/state",
+            "min": GAIN_MIN_DB,
+            "max": GAIN_MAX_DB,
+            "step": 1,
+            "unit_of_measurement": "dB",
+            "mode": "slider",
+            "icon": meta["vol_icon"],
+            "device": DEVICE_INFO,
+        }))
+        entities.append((f"homeassistant/switch/audio_hub_src_{k}_mute/config", {
+            "name": f"启用 {meta["label"]}",
+            "unique_id": f"audio_hub_src_{k}_mute",
+            "command_topic": f"smarthome/audio/hub/src/{k}/mute/set",
+            "state_topic": f"smarthome/audio/hub/src/{k}/mute/state",
+            "payload_on": "OFF",
+            "payload_off": "ON",
+            "icon": meta["vol_icon"],
+            "device": DEVICE_INFO,
+        }))
+
+    for topic, cfg in entities:
+        mqtt_pub(topic, json.dumps(cfg, ensure_ascii=False), retain=True)
+    for k in SOURCES:
+        mqtt_pub(f"smarthome/audio/hub/src/{k}/vol/state", str(mixer[k]["db"]), retain=True)
+        mqtt_pub(f"smarthome/audio/hub/src/{k}/mute/state", "ON" if mixer[k]["mute"] else "OFF", retain=True)
+
+    mqtt_pub("homeassistant/select/audio_hub_bt_paired/config", "", retain=True)
+    mqtt_pub("homeassistant/button/audio_hub_bt_remove/config", "", retain=True)
+    sync_paired_entities(force=True)
+    mqtt_pub(T_KA_STATE, "ON" if enabled else "OFF", retain=True)
+    mqtt_pub(T_OUT_JBL_STATE, "ON" if out_cfg["jbl"] else "OFF", retain=True)
+    mqtt_pub(T_OUT_PC_STATE, "ON" if out_cfg["pc"] else "OFF", retain=True)
+    mqtt_pub(T_AUX_STATE, "ON" if out_cfg.get("jbl_aux") else "OFF", retain=True)
+    pcv = get_pc_volume_pct()
+    if pcv is not None:
+        mqtt_pub(T_PC_VOL_STATE, str(pcv), retain=True)
+    mqtt_pub(T_PAIR_STATE, "ON" if time.time() < pairing_until else "OFF", retain=True)
+    mqtt_pub(T_CONN_STATE, "ON" if is_bt_connected() else "OFF", retain=True)
+    mqtt_pub("smarthome/audio/hub/eq/enable/state", "ON" if eq_cfg["enabled"] else "OFF", retain=True)
+    for bk in ("bass", "mid", "treble"):
+        mqtt_pub(f"smarthome/audio/hub/eq/{bk}/state", str(eq_cfg[bk]), retain=True)
+    apply_eq()
+    apply_output_routing()
+    mqtt_pub(T_SRC_STATE, inspect_and_sync_sink_inputs(force=True), retain=True)
+    vol = get_volume_pct()
+    if vol is not None:
+        mqtt_pub(T_VOL_STATE, str(vol), retain=True)
+
+def mqtt_listener():
+    global enabled, ap_artist, ap_title, ap_active
+    sub_topics = [
+        T_KA_SET, T_PAIR_SET, T_VOL_SET, T_PC_VOL_SET, T_OUT_JBL_SET, T_OUT_PC_SET, T_AUX_SET, T_RESET_CMD,
+        f"{T_BTREM_PREFIX}+", f"{T_BTCONN_PREFIX}+", f"{T_BTDISC_PREFIX}+",
+        "smarthome/audio/airplay/artist", "smarthome/audio/airplay/title",
+        "smarthome/audio/airplay/active_start", "smarthome/audio/airplay/active_end",
+        "smarthome/audio/hub/src/+/+/set",
+        "smarthome/audio/hub/eq/+/set",
+        "smarthome/audio/hub/btin/+/+/set",
+    ]
+    while True:
+        try:
+            publish_discovery()
+            cmd = ["docker", "exec", "mosquitto", "mosquitto_sub", "-h", "127.0.0.1", "-v"]
+            for st in sub_topics:
+                cmd += ["-t", st]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in proc.stdout:
+                parts = line.strip().split(" ", 1)
+                if len(parts) != 2:
+                    continue
+                topic, val = parts[0], parts[1].strip()
+                if topic == T_KA_SET and val.upper() in ("ON", "OFF"):
+                    enabled = (val.upper() == "ON")
+                    with open(STATE_FILE, "w") as f:
+                        f.write(val.upper())
+                    mqtt_pub(T_KA_STATE, val.upper(), retain=True)
+                elif topic == T_PAIR_SET and val.upper() in ("ON", "OFF"):
+                    set_pairing_mode(val.upper() == "ON")
+                elif topic == T_VOL_SET:
+                    try:
+                        set_volume_pct(float(val))
+                    except Exception:
+                        pass
+                elif topic == T_PC_VOL_SET:
+                    try:
+                        set_pc_volume_pct(float(val))
+                    except Exception:
+                        pass
+                elif topic == T_OUT_JBL_SET and val.upper() in ("ON", "OFF"):
+                    out_cfg["jbl"] = (val.upper() == "ON")
+                    save_out_cfg()
+                    mqtt_pub(T_OUT_JBL_STATE, val.upper(), retain=True)
+                    lbl = apply_output_routing()
+                    mqtt_pub(T_OUT_STATE, lbl, retain=True)
+                elif topic == T_OUT_PC_SET and val.upper() in ("ON", "OFF"):
+                    out_cfg["pc"] = (val.upper() == "ON")
+                    save_out_cfg()
+                    mqtt_pub(T_OUT_PC_STATE, val.upper(), retain=True)
+                    lbl = apply_output_routing()
+                    mqtt_pub(T_OUT_STATE, lbl, retain=True)
+                elif topic == T_AUX_SET and val.upper() in ("ON", "OFF"):
+                    set_aux_mode(val.upper() == "ON")
+                elif topic == T_RESET_CMD:
+                    reset_jbl_audio()
+                elif topic.startswith(T_BTREM_PREFIX):
+                    remove_bt_by_slug(topic[len(T_BTREM_PREFIX):])
+                elif topic.startswith(T_BTCONN_PREFIX):
+                    connect_bt_by_slug(topic[len(T_BTCONN_PREFIX):])
+                elif topic.startswith(T_BTDISC_PREFIX):
+                    disconnect_bt_by_slug(topic[len(T_BTDISC_PREFIX):])
+                elif topic == "smarthome/audio/airplay/artist":
+                    ap_artist = val
+                    if val:
+                        ap_active = True
+                elif topic == "smarthome/audio/airplay/title":
+                    ap_title = val
+                    if val:
+                        ap_active = True
+                elif topic == "smarthome/audio/airplay/active_start":
+                    ap_active = True
+                elif topic == "smarthome/audio/airplay/active_end":
+                    ap_active = False
+                    ap_artist = ""
+                    ap_title = ""
+                else:
+                    mbtin = re.match(r"^smarthome/audio/hub/btin/([0-9a-f]+)/(vol|mute)/set$", topic)
+                    if mbtin:
+                        bsl, bkind = mbtin.group(1), mbtin.group(2)
+                        if bsl not in bt_devices_cfg:
+                            bt_devices_cfg[bsl] = {"name": bsl, "db": 0, "mute": False}
+                        if bkind == "vol":
+                            try:
+                                bv = max(GAIN_MIN_DB, min(GAIN_MAX_DB, int(round(float(val)))))
+                                bt_devices_cfg[bsl]["db"] = bv
+                                save_mixer()
+                                inspect_and_sync_sink_inputs(force="vol")
+                            except Exception:
+                                pass
+                        elif bkind == "mute" and val.upper() in ("ON", "OFF"):
+                            bt_devices_cfg[bsl]["mute"] = (val.upper() == "ON")
+                            save_mixer()
+                            inspect_and_sync_sink_inputs(force="mute")
+                        continue
+                    meq = re.match(r"^smarthome/audio/hub/eq/(enable|bass|mid|treble)/set$", topic)
+                    if meq:
+                        ek = meq.group(1)
+                        if ek == "enable" and val.upper() in ("ON", "OFF"):
+                            eq_cfg["enabled"] = (val.upper() == "ON")
+                            save_eq_cfg()
+                            apply_eq()
+                            mqtt_pub("smarthome/audio/hub/eq/enable/state", val.upper(), retain=True)
+                        elif ek in ("bass", "mid", "treble"):
+                            try:
+                                ev = max(EQ_MIN_DB, min(EQ_MAX_DB, int(round(float(val)))))
+                                eq_cfg[ek] = ev
+                                save_eq_cfg()
+                                apply_eq()
+                                mqtt_pub(f"smarthome/audio/hub/eq/{ek}/state", str(ev), retain=True)
+                            except Exception:
+                                pass
+                        continue
+                    m = re.match(r"^smarthome/audio/hub/src/(ma|airplay|dlna|bt)/(vol|mute)/set$", topic)
+                    if m:
+                        sk, kind = m.group(1), m.group(2)
+                        if kind == "vol":
+                            try:
+                                v = max(GAIN_MIN_DB, min(GAIN_MAX_DB, int(round(float(val)))))
+                                mixer[sk]["db"] = v
+                                save_mixer()
+                                mqtt_pub(f"smarthome/audio/hub/src/{sk}/vol/state", str(v), retain=True)
+                                inspect_and_sync_sink_inputs(force="vol")
+                            except Exception:
+                                pass
+                        elif kind == "mute" and val.upper() in ("ON", "OFF"):
+                            mixer[sk]["mute"] = (val.upper() == "ON")
+                            save_mixer()
+                            mqtt_pub(f"smarthome/audio/hub/src/{sk}/mute/state", val.upper(), retain=True)
+                            inspect_and_sync_sink_inputs(force="mute")
+        except Exception:
+            pass
+        time.sleep(5)
+
+def main():
+    global known_paired_macs
+    t = threading.Thread(target=mqtt_listener, daemon=True)
+    t.start()
+    last_pulse = 0.0
+    last_reconnect = 0.0
+    last_bt_scan = 0.0
+    last_batt_poll = 0.0
+    last_conn = None
+    last_vol = None
+    last_src = None
+    last_now = None
+    last_bt_now = None
+    last_out = None
+    last_pc_vol = None
+    while True:
+        now = time.time()
+        if pairing_until > 0 and now >= pairing_until:
+            set_pairing_mode(False)
+
+        if now - last_bt_scan >= 5:
+            last_bt_scan = now
+            sync_paired_entities()
+
+        conn = is_bt_connected()
+        if conn != last_conn:
+            last_conn = conn
+            mqtt_pub(T_CONN_STATE, "ON" if conn else "OFF", retain=True)
+
+        src = inspect_and_sync_sink_inputs()
+        if src != last_src:
+            last_src = src
+            mqtt_pub(T_SRC_STATE, src, retain=True)
+
+        ap_streaming = ("AirPlay 2" in src) and ("AirPlay 2(已禁用)" not in src) and (not src.startswith("已暂停"))
+        if (ap_active or ap_streaming) and (ap_title or ap_artist) and not mixer["airplay"]["mute"]:
+            now_lbl = f"{ap_artist} - {ap_title}".strip(" -")
+        elif ap_streaming:
+            now_lbl = "AirPlay 播放中"
+        else:
+            now_lbl = "空闲"
+        if now_lbl != last_now:
+            last_now = now_lbl
+            mqtt_pub(T_NOW_STATE, now_lbl, retain=True)
+
+        bt_meta = read_bt_avrcp_now_playing() if ("蓝牙" in src and "已禁用" not in src) else ""
+        bt_now_lbl = bt_meta or ("蓝牙播放中" if ("蓝牙" in src and not src.startswith("已暂停") and "已禁用" not in src) else "空闲")
+        if bt_now_lbl != last_bt_now:
+            last_bt_now = bt_now_lbl
+            mqtt_pub(T_BT_NOW_STATE, bt_now_lbl, retain=True)
+
+        if conn and (now - last_batt_poll >= 300):
+            last_batt_poll = now
+            b = read_jbl_battery()
+            if b is not None:
+                mqtt_pub(T_BATT_STATE, str(b[0]), retain=True)
+                mqtt_pub(T_CHG_STATE, "ON" if b[1] else "OFF", retain=True)
+
+        out_lbl = get_output_label()
+        if out_lbl != last_out:
+            last_out = apply_output_routing()
+            mqtt_pub(T_OUT_STATE, last_out, retain=True)
+
+        pcv = get_pc_volume_pct()
+        if pcv is not None and pcv != last_pc_vol:
+            last_pc_vol = pcv
+            mqtt_pub(T_PC_VOL_STATE, str(pcv), retain=True)
+
+        vol = get_volume_pct()
+        if vol is not None and vol != last_vol:
+            last_vol = vol
+            mqtt_pub(T_VOL_STATE, str(vol), retain=True)
+
+        if out_cfg.get("jbl_aux"):
+            if conn:
+                subprocess.run(["bluetoothctl", "disconnect", BT_MAC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+            if enabled and out_cfg["jbl"] and (now - last_pulse >= PULSE_INTERVAL):
+                r_st = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=5)
+                aux_running = any(FALLBACK_SINK in ln and "RUNNING" in ln for ln in r_st.stdout.splitlines())
+                if not aux_running:
+                    subprocess.run(["paplay", f"--device={FALLBACK_SINK}", WAV_PATH], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    last_pulse = now
+        elif not conn:
+            if now - last_reconnect >= RECONNECT_INTERVAL:
+                last_reconnect = now
+                subprocess.run(["bluetoothctl", "connect", BT_MAC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            vol = get_volume_pct()
+            if vol is not None and vol != last_vol:
+                last_vol = vol
+                mqtt_pub(T_VOL_STATE, str(vol), retain=True)
+            st = get_sink_state()
+            if enabled and (now - last_pulse >= PULSE_INTERVAL) and st is not None:
+                if st != "RUNNING":
+                    subprocess.run(["paplay", f"--device={SINK_NAME}", WAV_PATH], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                last_pulse = now
+        time.sleep(3)
+
+if __name__ == "__main__":
+    main()

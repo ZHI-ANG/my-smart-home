@@ -1,0 +1,26 @@
+title: 音响
+views:
+  - title: 主控
+    path: output
+    icon: mdi:tune-vertical
+    cards:
+      - type: entities
+        show_header_toggle: false
+        entities:
+          - entity: input_select.dashboard_language
+            name: 语言 / 言語 / Language
+      - type: custom:audio-pipeline-card
+  - title: 硬件维护
+    path: hardware
+    icon: mdi:speaker-wireless
+    cards:
+      - type: entities
+        title: 输出端维护
+        show_header_toggle: false
+        entities:
+          - entity: "{{AUX_MODE_SWITCH_ENTITY}}"
+            name: 3.5mm AUX 有线模式
+          - entity: "{{KEEPALIVE_SWITCH_ENTITY}}"
+            name: 防休眠保活
+          - entity: "{{RESET_BUTTON_ENTITY}}"
+            name: 重置音频通道

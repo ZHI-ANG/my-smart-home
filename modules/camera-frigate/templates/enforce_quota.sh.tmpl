@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MAX_GB="${MAX_GB:-32}"
+TARGET_GB="${TARGET_GB:-30}"
+MAX_KB=$((MAX_GB * 1024 * 1024))
+TARGET_KB=$((TARGET_GB * 1024 * 1024))
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+CUR_KB=$(docker exec frigate du -sk /media/frigate/recordings 2>/dev/null | awk '{print $1}')
+if [ -n "${CUR_KB:-}" ] && [ "$CUR_KB" -gt "$MAX_KB" ]; then
+  docker exec frigate bash -c "
+    while [ \$(du -sk /media/frigate/recordings | awk '{print \$1}') -gt $TARGET_KB ]; do
+      OLDEST=\$(find /media/frigate/recordings -type f -name '*.mp4' | sort | head -n 10)
+      [ -z \"\$OLDEST\" ] && break
+      rm -f \$OLDEST
+      find /media/frigate/recordings -type d -empty -delete
+    done
+  "
+  if [ -f "$SCRIPT_DIR/stage_local_links.py" ]; then
+    docker exec -i frigate python3 - < "$SCRIPT_DIR/stage_local_links.py" >/dev/null 2>&1 || true
+  fi
+fi

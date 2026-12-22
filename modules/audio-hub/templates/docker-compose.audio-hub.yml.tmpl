@@ -1,0 +1,39 @@
+services:
+  shairport-sync:
+    image: mikebrady/shairport-sync:latest
+    container_name: shairport-sync
+    network_mode: host
+    restart: unless-stopped
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      - ENABLE_AVAHI=0
+      - ENABLE_NQPTP=1
+    volumes:
+      - ./shairport-sync.conf:/etc/shairport-sync.conf:ro
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - /run/avahi-daemon/socket:/run/avahi-daemon/socket
+      - /run/avahi-daemon/pid:/run/avahi-daemon/pid:ro
+      - /run/user/{{UID}}/pipewire-0:/tmp/pipewire-0
+
+  dlna-renderer:
+    build: ./dlna
+    image: smarthome/dlna-renderer:latest
+    container_name: dlna-renderer
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - PULSE_SERVER=unix:/run/user/{{UID}}/pulse/native
+    volumes:
+      - /run/user/{{UID}}/pulse:/run/user/{{UID}}/pulse
+    command:
+      - "-f"
+      - "{{ROOM_NAME}} Audio (DLNA)"
+      - "-u"
+      - "{{DLNA_UUID}}"
+      - "-I"
+      - "{{NET_IFACE}}"
+      - "-p"
+      - "49494"
+      - "--gstout-audiosink=alsasink"
+      - "--gstout-buffer-duration=2.0"

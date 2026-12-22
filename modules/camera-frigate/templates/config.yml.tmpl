@@ -1,0 +1,41 @@
+mqtt:
+  enabled: true
+  host: 127.0.0.1
+  port: 1883
+
+go2rtc:
+  webrtc:
+    candidates:
+      - "{{HOST_LAN_IP}}:8555"
+      - stun:8555
+  streams:
+    rtsp_cam_main:
+      - "{{RTSP_MAIN_URL}}"
+    rtsp_cam_sub:
+      - "{{RTSP_SUB_URL}}"
+
+record:
+  enabled: true
+  retain:
+    days: 7
+    mode: motion
+
+snapshots:
+  enabled: true
+  retain:
+    default: 7
+
+cameras:
+  rtsp_cam:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/rtsp_cam_main
+          roles: [record]
+        - path: rtsp://127.0.0.1:8554/rtsp_cam_sub
+          roles: [detect]
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
